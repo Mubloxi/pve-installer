@@ -4,6 +4,7 @@ use strict;
 use warnings;
 
 use File::Basename;
+use Cwd qw(abs_path);
 use IO::File;
 use List::Util qw(first);
 
@@ -52,6 +53,32 @@ sub get_dev_uuid {
     return basename($by_uuid_path);
 }
 
+# Resolve only a directly mounted whole disk or its direct partition. If the
+# installation medium uses a layered device, leave ISO filtering enabled.
+my sub installer_media_disk {
+    my ($mountinfo_path, $sysroot) = @_;
+    $mountinfo_path //= '/proc/self/mountinfo';
+    $sysroot //= '/sys';
+    open(my $mountinfo, '<', $mountinfo_path) or return;
+    my @media = grep { $_->[0] eq '/cdrom' } map {
+        my @fields = split(/ /);
+        [$fields[4] // '', $fields[2] // '']
+    } <$mountinfo>;
+    close($mountinfo);
+    return if @media != 1 || $media[0]->[1] !~ /^\d+:\d+$/;
+
+    my $source = abs_path("$sysroot/dev/block/$media[0]->[1]") or return;
+    return if $source =~ m|/virtual/block/|;
+    my @matches;
+    for my $disk (<$sysroot/block/*>) {
+        my $path = abs_path($disk) or next;
+        if ($source eq $path || ($source =~ m|^\Q$path\E/[^/]+$| && -f "$source/partition")) {
+            push @matches, $disk;
+        }
+    }
+    return @matches == 1 ? $matches[0] : undef;
+}
+
 # [
 #     [ <index>, "/dev/path", size_in_blocks, "model", logical_blocksize, <name as found in /sys/block> ]
 # ]
@@ -66,6 +93,7 @@ my sub hd_list {
 
     my $res = [];
     my $count = 0;
+    my $installer_disk = installer_media_disk();
     foreach my $bd (</sys/block/*>) {
         next if $bd =~ m|^/sys/block/ram\d+$|;
         next if $bd =~ m|^/sys/block/loop\d+$|;
@@ -79,7 +107,10 @@ my sub hd_list {
         next if !$info;
         next if $info !~ m/^E: DEVTYPE=disk$/m;
         next if $info =~ m/^E: ID_CDROM/m;
-        next if $info =~ m/^E: ID_FS_TYPE=iso9660/m;
+        # Never offer the active installer disk. Only relax the ISO-signature
+        # filter when its disk has been identified unambiguously.
+        next if defined($installer_disk) && $bd eq $installer_disk;
+        next if !defined($installer_disk) && $info =~ m/^E: ID_FS_TYPE=iso9660/m;
 
         my ($name) = $info =~ m/^N: (\S+)$/m;
         next if !$name;
